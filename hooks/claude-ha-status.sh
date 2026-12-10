@@ -220,29 +220,138 @@ rtk_publish() { # machine mslug now
   pub "$base/state" "$(jq -r '.today.saved' <<<"$attrs")"
 }
 
-# ---- tokens spent today, one session ------------------------------------------
-# This session and its subagents. Each API response is written once per content
-# block with the same id and identical usage, so dedupe by id or a turn with
-# thinking + text + a tool call counts three times. Dated in local time, like
-# the PRs.
-tokens_today() { # transcript today
-  { grep -h '"usage"' "$1" "${1%.jsonl}"/subagents/*.jsonl 2>/dev/null; } \
-        | jq -cR --arg today "$2" 'fromjson? | select(.message.usage? and .message.id? and .timestamp?)
-            | select((.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601
-                      | strflocaltime("%Y-%m-%d")) == $today)
-            | {id: .message.id, m: (.message.model // "unknown"), u: .message.usage}' 2>/dev/null \
-        | jq -sc 'def sums: {
-            input: (map(.u.input_tokens // 0) | add // 0),
-            output: (map(.u.output_tokens // 0) | add // 0),
-            cache_read: (map(.u.cache_read_input_tokens // 0) | add // 0),
-            cache_write: (map(.u.cache_creation_input_tokens // 0) | add // 0),
-            calls: length };
-          unique_by(.id) | sums + {by_model: (
-            # "<synthetic>" is a message Claude Code wrote itself (an error,
-            # an interruption), never a model call; it carries zero usage.
-            map(select(.m != "<synthetic>")) | group_by(.m)
-            | map({key: (.[0].m | sub("^claude-"; "") | sub("-[0-9]{8}$"; "")), value: sums})
-            | from_entries)}' 2>/dev/null
+# ---- reading the transcript: only what was added since last time ---------------
+# Everything this hook takes from a transcript -- the title, PRs, compactions,
+# context in use, model, version, tokens -- used to come from grepping the WHOLE
+# file, on every turn and every few tool calls, in every session at once. A
+# transcript only ever grows, and a long session's reaches hundreds of MB: with
+# eight sessions running, the hook's own greps held a Mac at a load of 200.
+# So each file is read from where the last run stopped, and what it said is kept
+# in the session's state (.scan): totals and latest values, never the lines.
+#
+# scan_new FILE OFFSET prints the lines a reader needs from the bytes past OFFSET,
+# then "#CONSUMED <new offset>". A line Claude Code is still writing has no
+# newline yet: when the last byte read is not one, nothing is taken this time
+# (the next append completes the line, and the next run reads it all). grep does
+# the filtering, so even the first read of a large transcript runs at grep speed.
+scan_new() { # file offset
+  local f="$1" off="$2" size
+  size=$(wc -c <"$f" 2>/dev/null | tr -d ' ')
+  case "$size" in ''|*[!0-9]*) printf '#CONSUMED %s\n' "$off"; return ;; esac
+  # A file smaller than where we stopped was replaced: read it again from the top.
+  [ "$size" -lt "$off" ] && off=0
+  # Nothing new (and BSD head refuses a count of 0).
+  [ "$size" -eq "$off" ] && { printf '#CONSUMED %s\n' "$off"; return; }
+  # The byte at position $size: the last one this read would take.
+  if [ "$(tail -c +"$size" "$f" 2>/dev/null | head -c 1 | od -An -c | tr -d ' ')" != '\n' ]; then
+    printf '#CONSUMED %s\n' "$off"; return
+  fi
+  tail -c +$((off + 1)) "$f" 2>/dev/null | head -c $((size - off)) \
+    | grep -F -e '"usage"' -e '"custom-title"' -e '"ai-title"' -e '"pr-link"' -e '"compact_boundary"'
+  printf '#CONSUMED %s\n' "$size"
+}
+
+# One small object per line of interest; the lines themselves never reach a
+# variable, so the first read of a 270MB transcript costs time, not memory.
+# Dated in local time, like the PRs.
+SCAN_EXTRACT='fromjson? as $r
+  | def day: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 | strflocaltime("%Y-%m-%d");
+  ( $r | select(.message.usage? and .message.id? and .timestamp?)
+      | {k: "u", id: .message.id, m: (.message.model // "unknown"), d: (.timestamp | day),
+         u: (.message.usage | {i: (.input_tokens // 0), o: (.output_tokens // 0),
+                               r: (.cache_read_input_tokens // 0), w: (.cache_creation_input_tokens // 0),
+                               hasr: has("cache_read_input_tokens")}),
+         v: ($r.version // null)} ),
+  ( $r | select(.type? == "custom-title") | {k: "ct", v: (.customTitle // .title // null)} ),
+  ( $r | select(.type? == "ai-title") | {k: "at", v: (.aiTitle // null)} ),
+  ( $r | select(.prNumber? and .timestamp?) | {k: "pr", n: "#\(.prNumber)", d: (.timestamp | day)} ),
+  ( $r | select(.subtype? == "compact_boundary" and .timestamp?)
+      | {k: "c", d: (.timestamp | day), t: (.compactMetadata.trigger? // "auto")} )'
+
+# Folds the new objects into .scan. Each API response is written once per
+# content block with the same id and identical usage, so a response is counted
+# once by id (the last few hundred ids are kept, since a response's blocks are
+# written together), or a turn with thinking + text + a tool call counts three
+# times. A subagent's file contributes tokens only, as before.
+SCAN_FOLD='def blank: {i: 0, o: 0, r: 0, w: 0, calls: 0};
+  . as $new
+  | (if ($scan.day // "") != $today
+     then $scan + {day: $today, tok: {}, compact: {auto: 0, manual: 0}} else $scan end)
+  | .seen = (reduce (.ids // [])[] as $i ({}; .[$i] = true))
+  | reduce $new[] as $x (.;
+      if $x.k == "u" then
+        (if ($sub == "0" and $x.u.hasr) then .ctx = ($x.u.i + $x.u.r + $x.u.w) else . end)
+        | (if ($sub == "0") then .model = $x.m | .ver = ($x.v // .ver) else . end)
+        | if $x.d != $today or .seen[$x.id] then .
+          else .seen[$x.id] = true | .ids = ((.ids // []) + [$x.id])
+             | .tok[$x.m] = ((.tok[$x.m] // blank)
+                 | .i += $x.u.i | .o += $x.u.o | .r += $x.u.r | .w += $x.u.w | .calls += 1)
+          end
+      elif $sub == "1" then .
+      elif $x.k == "ct" then (if $x.v then .ct = $x.v else . end)
+      elif $x.k == "at" then (if $x.v then .at = $x.v else . end)
+      elif $x.k == "pr" then .prs[$x.n] = ([.prs[$x.n] // $x.d, $x.d] | min)
+      elif $x.k == "c" and $x.d == $today then
+        (if $x.t == "manual" then .compact.manual += 1 else .compact.auto += 1 end)
+      else . end)
+  | del(.seen) | .ids = ((.ids // [])[-400:])'
+
+# scan_update SCANJSON SUB TODAY FILE... -> the scan with every FILE read up to
+# date. However many files, the lines all go through one extract and one fold:
+# starting jq is the expensive part, not reading.
+scan_update() {
+  local scan="$1" sub="$2" today="$3"; shift 3
+  [ $# -gt 0 ] || { printf '%s\n' "$scan"; return; }
+  local tmp f off out
+  tmp=$(mktemp -d 2>/dev/null) || { printf '%s\n' "$scan"; return; }
+  printf '%s\n' "$@" | jq -rR --argjson scan "$scan" '"\($scan.files[.] // 0)\t\(.)"' > "$tmp/offs"
+  while IFS=$'\t' read -r off f; do
+    case "$off" in ''|*[!0-9]*) off=0 ;; esac
+    out=$(scan_new "$f" "$off")
+    printf '%s\n' "$out" | sed '$d' >> "$tmp/lines"
+    printf '%s\t%s\n' "$f" "$(printf '%s\n' "$out" | tail -1 | sed -n 's/^#CONSUMED //p')" >> "$tmp/done"
+  done < "$tmp/offs"
+  local consumed
+  consumed=$(jq -cRn '[inputs | split("\t") | select(.[1] | test("^[0-9]+$"))
+                       | {(.[0]): (.[1] | tonumber)}] | add // {}' < "$tmp/done" 2>/dev/null)
+  [ -z "$consumed" ] && consumed='{}'
+  jq -cR "$SCAN_EXTRACT" < "$tmp/lines" 2>/dev/null \
+    | jq -sc --argjson scan "$scan" --arg sub "$sub" --arg today "$today" \
+        --argjson done "$consumed" "$SCAN_FOLD"' | .files = ((.files // {}) + $done)' 2>/dev/null \
+    || printf '%s\n' "$scan"
+  rm -rf "$tmp"
+}
+
+# The session's transcript and its subagents' files, all brought up to date.
+scan_transcript() { # scan transcript today
+  local scan="$1" t="$2" today="$3" new
+  [ -f "$t" ] || { printf '%s\n' "$scan"; return; }
+  new=$(scan_update "$scan" 0 "$today" "$t"); [ -n "$new" ] && scan="$new"
+  # A long session can have a couple of hundred subagent files, nearly all
+  # finished. One wc over all of them and one jq for the offsets already read;
+  # only a file that has grown is opened.
+  local subs=("${t%.jsonl}"/subagents/*.jsonl)
+  [ -f "${subs[0]}" ] || { printf '%s\n' "$scan"; return; }
+  local grown=()
+  while IFS= read -r f; do [ -n "$f" ] && grown+=("$f"); done < <(
+    wc -c "${subs[@]}" 2>/dev/null | awk 'NF == 2 && $2 != "total" {print $1 "\t" $2}' \
+      | jq -rR --argjson scan "$scan" 'split("\t") | select(.[0] != (($scan.files[.[1]] // 0) | tostring)) | .[1]')
+  [ ${#grown[@]} -gt 0 ] && { new=$(scan_update "$scan" 1 "$today" "${grown[@]}"); [ -n "$new" ] && scan="$new"; }
+  printf '%s\n' "$scan"
+}
+
+# Tokens spent today by this session and its subagents, in the shape the
+# dashboard reads. "<synthetic>" is a message Claude Code wrote itself (an error,
+# an interruption), never a model call; it carries zero usage, and is counted in
+# the calls but not listed as a model.
+scan_tokens() { # scan
+  jq -c 'def out: {input: .i, output: .o, cache_read: .r, cache_write: .w, calls: .calls};
+    (.tok // {}) as $t
+    | ([$t[]] | reduce .[] as $m ({i: 0, o: 0, r: 0, w: 0, calls: 0};
+        .i += $m.i | .o += $m.o | .r += $m.r | .w += $m.w | .calls += $m.calls)) | out
+    | .by_model = ($t | to_entries | map(select(.key != "<synthetic>"))
+        | map({key: (.key | sub("^claude-"; "") | sub("-[0-9]{8}$"; "")), value: (.value | out)})
+        | from_entries)' <<<"$1"
 }
 
 # ---- output tokens today, per machine ------------------------------------------
@@ -564,7 +673,7 @@ main() {
   # assistant turn carries the model and the CLI version. This is the session
   # stating what it did, rather than us inferring it from a branch that may since
   # have moved -- and it needs neither `gh` nor a git repo to be right.
-  local model ccver tprs="" ctx="" tok="" compact="" tok_counted=0
+  local model ccver tprs="" ctx="" tok="" compact="" tok_counted=0 scan='{}' scanned=0
   if [ -f "$transcript" ]; then
     # Model and version are current state, so the tail is enough. Drop its first
     # line: a byte-offset tail lands mid-record nearly every time.
@@ -578,47 +687,48 @@ main() {
     # string values quotes are escaped (\"model\"), so an unescaped
     # "model":"claude-..." can only be the transcript's own field, never
     # something a tool printed.
-    [ -z "$model" ] && model=$(grep -o '"model":"claude-[^"]*"' "$transcript" 2>/dev/null | tail -1 | sed 's/.*:"//; s/"$//')
-    [ -z "$ccver" ] && ccver=$(grep -o '"version":"[0-9][0-9.]*"' "$transcript" 2>/dev/null | tail -1 | sed 's/.*:"//; s/"$//')
-    # PRs need the WHOLE file -- one opened early in a long session is nowhere
-    # near the tail. grep first and hand jq the handful of lines that match:
-    # over a 14MB transcript that is milliseconds against seconds. Only on the
-    # infrequent events, because those are the ones that are not per-tool-call.
-    case "$ev" in
+    # Everything else comes from the incremental read (scan_transcript): only
+    # the bytes written since the last run are read, whatever the file's size.
+    # One read at a time per session: the first read of a long session that
+    # began before this hook did can take a minute, and the session lock is
+    # only waited on for five seconds. A run that finds a read under way uses
+    # what was last saved. A marker older than ten minutes is a run that died.
+    local scanlock="$STATE_DIR/$sid.scan"
+    [ -d "$scanlock" ] && [ -n "$(find "$scanlock" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$scanlock" 2>/dev/null
+    scan=$(jq -c '.scan // {}' <<<"$prev")
+    if mkdir "$scanlock" 2>/dev/null; then
+      scan=$(scan_transcript "$scan" "$transcript" "$today")
+      rmdir "$scanlock" 2>/dev/null
+    fi
+    [ -z "$scan" ] && scan='{}'
+    # Until this transcript has been read once, the scan knows nothing, and
+    # publishing from it would put 0 tokens up for a session that has spent
+    # millions -- and the jump back when the read finishes reads as a flood on
+    # the output-rate chart (it did, 342,912 a minute, the day this shipped).
+    # So a run with no read behind it keeps what was published before.
+    scanned=$(jq -r --arg t "$transcript" 'if .files[$t] then 1 else 0 end' <<<"$scan")
+    [ -z "$model" ] && model=$(jq -r '.model // empty' <<<"$scan")
+    [ -z "$ccver" ] && ccver=$(jq -r '.ver // empty' <<<"$scan")
+    [ "$scanned" = 1 ] && case "$ev" in
       Stop|SessionEnd|SessionStart)
         # Each PR is dated by its EARLIEST record, in local time: the record is
         # re-emitted every turn, so only the first one says when it was opened.
-        tprs=$(grep -F '"pr-link"' "$transcript" 2>/dev/null \
-               | jq -cR 'fromjson? | select(.prNumber and .timestamp)
-                         | {n: "#\(.prNumber)", t: .timestamp}' 2>/dev/null \
-               | jq -sc 'group_by(.n) | map({n: .[0].n, d: (min_by(.t).t
-                         | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601
-                         | strflocaltime("%Y-%m-%d"))})' 2>/dev/null)
+        tprs=$(jq -c '(.prs // {}) | to_entries | map({n: .key, d: .value})' <<<"$scan")
         # Context in use = what the last turn actually sent: fresh input plus
-        # everything read from or written to cache. Taken from ONE record, never
-        # by grepping the three numbers separately -- they would come from
-        # different turns and sum to a figure no request ever had.
-        ctx=$(grep '"cache_read_input_tokens"' "$transcript" 2>/dev/null | tail -1 \
-              | jq -r '.message.usage
-                       | ((.input_tokens // 0) + (.cache_read_input_tokens // 0)
-                          + (.cache_creation_input_tokens // 0))' 2>/dev/null)
-        tok=$(tokens_today "$transcript" "$today"); tok_counted=1
+        # everything read from or written to cache, from ONE record -- three
+        # numbers from different turns would sum to a figure no request ever had.
+        ctx=$(jq -r '.ctx // empty' <<<"$scan")
+        tok=$(scan_tokens "$scan"); tok_counted=1
         # Compactions today: each one throws away the context the cache was built on.
         # Split by trigger: "manual" is you running /compact, a choice; "auto" is
         # the session hitting its context limit, and more than one in a day is
         # the sign it should have been restarted instead.
-        compact=$(grep -F '"compact_boundary"' "$transcript" 2>/dev/null \
-                  | jq -cR --arg today "$today" 'fromjson? | select(.subtype? == "compact_boundary" and .timestamp?)
-                      | select((.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601
-                                | strflocaltime("%Y-%m-%d")) == $today)
-                      | (.compactMetadata.trigger? // "auto")' 2>/dev/null \
-                  | jq -sc '{auto: map(select(. != "manual")) | length,
-                             manual: map(select(. == "manual")) | length}' 2>/dev/null) ;;
+        compact=$(jq -c '.compact // {auto: 0, manual: 0}' <<<"$scan") ;;
       *)
         # Mid-turn: the tokens alone, and not on every tool call.
         local tok_at; tok_at=$(g tok_at); case "$tok_at" in ''|*[!0-9]*) tok_at=0 ;; esac
         if [ "$TOKENS_RECHECK" -gt 0 ] && [ $((now - tok_at)) -ge "$TOKENS_RECHECK" ]; then
-          tok=$(tokens_today "$transcript" "$today"); tok_counted=1
+          tok=$(scan_tokens "$scan"); tok_counted=1
         fi ;;
     esac
   fi
@@ -630,14 +740,11 @@ main() {
 
   # ---- label: env override > /rename title > repo·shortid -------------------
   local label="${CLAUDE_SESSION_LABEL:-}"
-  if [ -z "$label" ] && [ -f "$transcript" ]; then
-    label=$(grep -F '"custom-title"' "$transcript" 2>/dev/null | tail -1 | jq -r '.customTitle // .title // empty' 2>/dev/null)
-  fi
-  if [ -z "$label" ] && [ -f "$transcript" ]; then
-    # Claude Code's own auto-title. Stale (set once, early) but human-readable,
-    # which beats "myrepo · a6d4be" when seven sessions are on screen.
-    label=$(grep -F '"ai-title"' "$transcript" 2>/dev/null | tail -1 | jq -r '.aiTitle // empty' 2>/dev/null)
-  fi
+  # The /rename title, else Claude Code's own auto-title: stale (set once, early)
+  # but human-readable, which beats "myrepo · a6d4be" when seven sessions are on
+  # screen. Both are the latest the incremental read has seen.
+  [ -z "$label" ] && label=$(jq -r '.ct // .at // empty' <<<"$scan")
+  [ -z "$label" ] && [ "$scanned" != 1 ] && label=$(g label)
   [ -z "$label" ] && label="$repo · ${sid:0:6}"
 
   # ---- daily counters -------------------------------------------------------
@@ -692,12 +799,12 @@ main() {
     --arg model "${model:-}" --arg ccver "${ccver:-}" --argjson tprs "$tprs" --arg today "$today" \
     --argjson ctx "$ctx" --argjson ctxlimit "$CONTEXT_LIMIT" \
     --argjson tok "$tok" --argjson compact "$compact" --argjson tok_counted "$tok_counted" \
-    --arg last_prompt "$last_prompt" '
+    --argjson scan "$scan" --arg last_prompt "$last_prompt" '
     .state=$state | .state_since=$since | .last_pub=$now | .machine=$machine
     | .branch=$branch | .repo=$repo | .label=$label | .workdir=$workdir
     | .pr_number=$pr_num | .pr_url=$pr_url | .pr_title=$pr_title | .pr_checked=$pr_checked
     | .day=$day | .wait_today=$wait | .prompts_today=$prompts | .last_prompt=$last_prompt
-    | .model = $model | .cc_version = $ccver
+    | .model = $model | .cc_version = $ccver | .scan = $scan
     | .tokens_today = ($tok // .tokens_today // null)
     | .tok_at = (if $tok_counted == 1 then $now else (.tok_at // 0) end)
     | .compactions = ($compact // .compactions // {auto: 0, manual: 0})
@@ -813,7 +920,9 @@ main() {
   [ -n "$prev_at" ] && [ $((now - prev_at)) -lt "$SUMMARY_THROTTLE" ] && return 0
 
   local excerpt
-  excerpt=$(jq -rs '
+  # The last 4MB is plenty for fourteen short messages; slurping a 270MB
+  # transcript whole took gigabytes. The first line of a byte tail is partial.
+  excerpt=$(tail -c 4194304 "$transcript" 2>/dev/null | tail -n +2 | jq -R 'fromjson?' 2>/dev/null | jq -rs '
       [ .[] | select(.type=="user" or .type=="assistant")
         | {t: .type, c: (.message.content
             | if type=="string" then .
@@ -821,7 +930,7 @@ main() {
               else "" end)}
         | select(.c != "" and (.c | startswith("<") | not))
         | "\(.t): \(.c[0:300])" ] | .[-14:] | join("\n")
-    ' "$transcript" 2>/dev/null)
+    ' 2>/dev/null)
   [ -z "$excerpt" ] && return 0
 
   # The excerpt ends mid-conversation, and asked plainly to summarise it, the
