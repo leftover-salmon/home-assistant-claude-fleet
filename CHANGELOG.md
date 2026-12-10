@@ -21,6 +21,17 @@ below is also a release there.
 
 Changes on `main` that are not in a release yet.
 
+- **The hook reads only what a transcript added since its last run.** It used to grep the
+  whole transcript for the title, PRs, compactions, context and tokens on every turn, and
+  every couple of minutes mid-turn, in every session at once. Transcripts only grow, and a
+  long session's passes 250MB: with eight sessions open, the hook's own greps held a Mac at
+  a load average of 200. Each file is now read from where the last run stopped, and what it
+  said is kept in the session's state as running totals. On a 274MB transcript a run with
+  nothing new takes 0.1s (it took 40s); the numbers are the same, checked against the old
+  whole-file read on real transcripts. The first run on a session that began under the old
+  hook still reads it once from the top. The summary's excerpt now reads the last 4MB
+  instead of loading the whole transcript into jq.
+
 ## Home Assistant files 0.7.2 (2026-11-30)
 
 **To update:** copy `homeassistant/packages/claude_fleet.yaml` and

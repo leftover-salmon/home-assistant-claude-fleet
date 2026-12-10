@@ -64,6 +64,9 @@ jobs:
       - name: A removed worktree keeps its session's project
         run: tests/repo_of_test.sh
 
+      - name: Reading only what a transcript added gives the whole-file answers
+        run: tests/transcript_scan_test.sh
+
       - name: Self-test (every check must be able to fail)
         run: tests/e2e/run.sh selftest
 
