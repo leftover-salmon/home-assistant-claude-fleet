@@ -21,6 +21,12 @@ below is also a release there.
 
 Changes on `main` that are not in a release yet.
 
+## Hook 0.1.17 (2026-12-10)
+
+**To update:** with the plugin, `/plugin` → **Marketplaces** → claude-fleet → **Update**,
+then update the plugin; with the script, `git pull && ./install.sh`. Sessions already
+running keep the old hook until they are restarted. No Home Assistant files to update.
+
 - **The hook reads only what a transcript added since its last run.** It used to grep the
   whole transcript for the title, PRs, compactions, context and tokens on every turn, and
   every couple of minutes mid-turn, in every session at once. Transcripts only grow, and a
@@ -28,12 +34,13 @@ Changes on `main` that are not in a release yet.
   a load average of 200. Each file is now read from where the last run stopped, and what it
   said is kept in the session's state as running totals. On a 274MB transcript a run with
   nothing new takes 0.1s (it took 40s); the numbers are the same, checked against the old
-  whole-file read on real transcripts. The first run on a session that began under the old
-  hook still reads it once from the top. The summary's excerpt now reads the last 4MB
-  instead of loading the whole transcript into jq. After updating, each session that is
-  already open reads its transcript once from the top on its next event: seconds for most,
-  about a minute for one of a few hundred MB. Until that read finishes, the session keeps
-  showing the numbers it had.
+  whole-file read on real transcripts. The summary's excerpt now reads the last 4MB
+  instead of loading the whole transcript into jq.
+- **The first run reads a long session once from the top.** A session that began, or was
+  resumed, before the update reads its transcript in full the first time the new hook sees
+  it: seconds for most, about a minute for one of a few hundred MB. Until that read
+  finishes, the session keeps showing the numbers it had, so nothing on the dashboard drops
+  to zero or jumps.
 
 ## Home Assistant files 0.7.2 (2026-11-30)
 
