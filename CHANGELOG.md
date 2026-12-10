@@ -30,7 +30,10 @@ Changes on `main` that are not in a release yet.
   nothing new takes 0.1s (it took 40s); the numbers are the same, checked against the old
   whole-file read on real transcripts. The first run on a session that began under the old
   hook still reads it once from the top. The summary's excerpt now reads the last 4MB
-  instead of loading the whole transcript into jq.
+  instead of loading the whole transcript into jq. After updating, each session that is
+  already open reads its transcript once from the top on its next event: seconds for most,
+  about a minute for one of a few hundred MB. Until that read finishes, the session keeps
+  showing the numbers it had.
 
 ## Home Assistant files 0.7.2 (2026-11-30)
 
