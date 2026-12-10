@@ -673,7 +673,7 @@ main() {
   # assistant turn carries the model and the CLI version. This is the session
   # stating what it did, rather than us inferring it from a branch that may since
   # have moved -- and it needs neither `gh` nor a git repo to be right.
-  local model ccver tprs="" ctx="" tok="" compact="" tok_counted=0 scan='{}'
+  local model ccver tprs="" ctx="" tok="" compact="" tok_counted=0 scan='{}' scanned=0
   if [ -f "$transcript" ]; then
     # Model and version are current state, so the tail is enough. Drop its first
     # line: a byte-offset tail lands mid-record nearly every time.
@@ -701,9 +701,15 @@ main() {
       rmdir "$scanlock" 2>/dev/null
     fi
     [ -z "$scan" ] && scan='{}'
+    # Until this transcript has been read once, the scan knows nothing, and
+    # publishing from it would put 0 tokens up for a session that has spent
+    # millions -- and the jump back when the read finishes reads as a flood on
+    # the output-rate chart (it did, 342,912 a minute, the day this shipped).
+    # So a run with no read behind it keeps what was published before.
+    scanned=$(jq -r --arg t "$transcript" 'if .files[$t] then 1 else 0 end' <<<"$scan")
     [ -z "$model" ] && model=$(jq -r '.model // empty' <<<"$scan")
     [ -z "$ccver" ] && ccver=$(jq -r '.ver // empty' <<<"$scan")
-    case "$ev" in
+    [ "$scanned" = 1 ] && case "$ev" in
       Stop|SessionEnd|SessionStart)
         # Each PR is dated by its EARLIEST record, in local time: the record is
         # re-emitted every turn, so only the first one says when it was opened.
@@ -738,6 +744,7 @@ main() {
   # but human-readable, which beats "myrepo · a6d4be" when seven sessions are on
   # screen. Both are the latest the incremental read has seen.
   [ -z "$label" ] && label=$(jq -r '.ct // .at // empty' <<<"$scan")
+  [ -z "$label" ] && [ "$scanned" != 1 ] && label=$(g label)
   [ -z "$label" ] && label="$repo · ${sid:0:6}"
 
   # ---- daily counters -------------------------------------------------------
